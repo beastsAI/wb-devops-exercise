@@ -1,0 +1,46 @@
+# Fast feedback with no cloud access. Each gate below earns its place:
+#   - terraform fmt   : style drift is caught before review, not in it.
+#   - terraform validate: catches type/reference errors before a plan is attempted.
+#   - tflint          : flags provider misuse and deprecated/invalid arguments.
+#   - checkov         : IaC security scan — surfaces public exposure, missing
+#                       encryption, etc. before anything is provisioned.
+#   - helm lint       : chart renders and is structurally valid.
+jobs:
+  - job: static_checks
+    displayName: Static checks
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+      - task: TerraformInstaller@1
+        inputs:
+          terraformVersion: $(TF_VERSION)
+
+      - script: terraform fmt -check -recursive
+        displayName: terraform fmt
+
+      # validate needs init, but not a backend or credentials.
+      - script: |
+          set -e
+          terraform -chdir=terraform init -backend=false
+          terraform -chdir=terraform validate
+        displayName: terraform validate
+
+      - script: |
+          set -e
+          curl -sL https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+          tflint --chdir=terraform --recursive
+        displayName: tflint
+
+      - script: |
+          pipx install checkov
+          checkov -d terraform --quiet --compact
+        displayName: checkov (IaC security scan)
+
+      - script: |
+          set -e
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          helm lint helm/app -f helm/app/values-dev.yaml \
+            --set image.repository=placeholder,image.tag=placeholder-sha \
+            --set serviceAccount.workloadIdentityClientId=00000000-0000-0000-0000-000000000000 \
+            --set keyVault.name=placeholder,keyVault.tenantId=00000000-0000-0000-0000-000000000000
+        displayName: helm lint

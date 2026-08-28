@@ -1,0 +1,166 @@
+parameters:
+  - name: environment
+    type: string
+  - name: dependsOn
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: chartArtifact
+    type: string
+  - name: applyCondition
+    type: string
+  - name: imageName
+    type: string
+    default: sample-http-api
+  - name: imageTag
+    type: string
+
+# Three stages per environment — plan, apply, deploy — from ONE template, so dev
+# and prod are the same definition with different parameters.
+stages:
+  # ---- PLAN -----------------------------------------------------------------
+  # Produces a plan file that is published and later applied verbatim, so what a
+  # reviewer sees in the logs is exactly what gets applied.
+  - stage: Plan_${{ parameters.environment }}
+    displayName: Plan (${{ parameters.environment }})
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - job: plan
+        displayName: terraform plan
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: $(TF_VERSION)
+          - task: AzureCLI@2
+            displayName: terraform plan
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              addSpnToEnvironment: true # exposes the federated token for OIDC
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                export ARM_USE_OIDC=true
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_OIDC_TOKEN="$idToken"
+                export ARM_SUBSCRIPTION_ID="${{ parameters.subscriptionId }}"
+
+                terraform -chdir=terraform init \
+                  -backend-config=env/${{ parameters.environment }}.backend.hcl
+                terraform -chdir=terraform plan \
+                  -var-file=env/${{ parameters.environment }}.tfvars \
+                  -var subscription_id="$ARM_SUBSCRIPTION_ID" \
+                  -out=tfplan
+          - publish: terraform/tfplan
+            artifact: tfplan-${{ parameters.environment }}
+            displayName: Publish plan
+
+  # ---- APPLY ----------------------------------------------------------------
+  # Deployment job targeting the '${{ parameters.environment }}' Environment, so
+  # the approval/checks configured there (prod = manual approval) gate it.
+  - stage: Apply_${{ parameters.environment }}
+    displayName: Apply (${{ parameters.environment }})
+    dependsOn: Plan_${{ parameters.environment }}
+    condition: ${{ parameters.applyCondition }}
+    jobs:
+      - deployment: apply
+        displayName: terraform apply
+        pool:
+          vmImage: ubuntu-latest
+        environment: ${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: TerraformInstaller@1
+                  inputs:
+                    terraformVersion: $(TF_VERSION)
+                - download: current
+                  artifact: tfplan-${{ parameters.environment }}
+                - task: AzureCLI@2
+                  displayName: terraform apply + export outputs
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    addSpnToEnvironment: true
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_OIDC_TOKEN="$idToken"
+                      export ARM_SUBSCRIPTION_ID="${{ parameters.subscriptionId }}"
+
+                      cp "$(Pipeline.Workspace)/tfplan-${{ parameters.environment }}/tfplan" terraform/tfplan
+                      terraform -chdir=terraform init \
+                        -backend-config=env/${{ parameters.environment }}.backend.hcl
+                      # Apply the reviewed plan exactly — no re-plan.
+                      terraform -chdir=terraform apply -auto-approve tfplan
+
+                      mkdir -p "$(Build.ArtifactStagingDirectory)/tfout"
+                      terraform -chdir=terraform output -json \
+                        > "$(Build.ArtifactStagingDirectory)/tfout/outputs.json"
+                - publish: $(Build.ArtifactStagingDirectory)/tfout
+                  artifact: tfout-${{ parameters.environment }}
+                  displayName: Publish terraform outputs
+
+  # ---- DEPLOY ---------------------------------------------------------------
+  # Consumes the SAME packaged chart as every other environment; only the values
+  # file and the injected outputs differ. Auth to the cluster is via Entra
+  # (kubelogin) — never the admin kubeconfig.
+  - stage: Deploy_${{ parameters.environment }}
+    displayName: Deploy (${{ parameters.environment }})
+    dependsOn: Apply_${{ parameters.environment }}
+    jobs:
+      - deployment: deploy
+        displayName: helm upgrade
+        pool:
+          vmImage: ubuntu-latest
+        environment: ${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: ${{ parameters.chartArtifact }}
+                - download: current
+                  artifact: tfout-${{ parameters.environment }}
+                - task: AzureCLI@2
+                  displayName: helm upgrade --install
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      OUT="$(Pipeline.Workspace)/tfout-${{ parameters.environment }}/outputs.json"
+                      RG=$(jq -r '.resource_group_name.value' "$OUT")
+                      AKS=$(jq -r '.aks_name.value' "$OUT")
+                      ACR=$(jq -r '.acr_login_server.value' "$OUT")
+                      CLIENT_ID=$(jq -r '.workload_identity_client_id.value' "$OUT")
+                      KV=$(jq -r '.key_vault_name.value' "$OUT")
+                      NS=$(jq -r '.workload_namespace.value' "$OUT")
+                      TENANT=$(az account show --query tenantId -o tsv)
+
+                      # Non-admin credentials + Entra auth. No --admin.
+                      az aks install-cli
+                      az aks get-credentials -g "$RG" -n "$AKS" --overwrite-existing
+                      kubelogin convert-kubeconfig -l azurecli
+
+                      CHART=$(ls "$(Pipeline.Workspace)/${{ parameters.chartArtifact }}"/*.tgz)
+                      helm upgrade --install app "$CHART" \
+                        --namespace "$NS" --create-namespace \
+                        -f "$(Pipeline.Workspace)/${{ parameters.chartArtifact }}/values-${{ parameters.environment }}.yaml" \
+                        --set image.repository="$ACR/${{ parameters.imageName }}" \
+                        --set image.tag="${{ parameters.imageTag }}" \
+                        --set serviceAccount.workloadIdentityClientId="$CLIENT_ID" \
+                        --set keyVault.name="$KV" \
+                        --set keyVault.tenantId="$TENANT" \
+                        --wait --atomic --timeout 5m

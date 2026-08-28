@@ -1,0 +1,8 @@
+apiVersion: v2
+name: sample-http-api
+description: HTTP service deployed to AKS. One chart, per-environment values.
+type: application
+# Chart version tracks the packaging; appVersion is informational only — the
+# real image tag is injected by the pipeline at deploy time (never "latest").
+version: 0.1.0
+appVersion: "0.1.0"

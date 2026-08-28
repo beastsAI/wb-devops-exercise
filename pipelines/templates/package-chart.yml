@@ -1,0 +1,25 @@
+parameters:
+  - name: artifactName
+    type: string
+
+# Package the Helm chart exactly once and publish the .tgz. Both dev and prod
+# deploy stages consume this same artifact, guaranteeing identical templates
+# reach both environments — only the values file differs.
+jobs:
+  - job: package
+    displayName: Package chart
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+      - script: |
+          set -e
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          mkdir -p $(Build.ArtifactStagingDirectory)/chart
+          helm package helm/app --destination $(Build.ArtifactStagingDirectory)/chart
+          # keep the values files alongside the packaged chart
+          cp helm/app/values-*.yaml $(Build.ArtifactStagingDirectory)/chart/
+        displayName: helm package
+
+      - publish: $(Build.ArtifactStagingDirectory)/chart
+        artifact: ${{ parameters.artifactName }}
+        displayName: Publish chart artifact

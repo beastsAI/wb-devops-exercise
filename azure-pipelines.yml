@@ -1,0 +1,85 @@
+##############################################################################
+# Delivery pipeline: validate -> package chart -> (plan -> apply -> deploy) per
+# environment. Dev flows automatically; prod is gated by an environment check.
+#
+# The SAME stage templates run for both environments — only the parameters
+# differ — so dev and prod are provably promoted through one definition.
+#
+# Auth is OIDC end to end: each Azure* task uses a workload-identity-federation
+# service connection, so no client secret is ever stored in a variable group,
+# and no cluster admin kubeconfig is ever fetched.
+##############################################################################
+
+# The image is built and pushed by another team (out of scope here). Its
+# immutable tag/digest is supplied at queue time and injected into the chart.
+parameters:
+  - name: imageTag
+    type: string
+    default: "set-me" # e.g. a git-sha tag or sha256 digest already in ACR
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+      - helm/**
+      - azure-pipelines.yml
+      - pipelines/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+      - helm/**
+
+variables:
+  - group: aks-delivery # non-secret: serviceConnection name, subscriptionId, ACR name
+  - name: TF_VERSION
+    value: "1.9.8"
+  - name: chartArtifact
+    value: "chart"
+
+stages:
+  # 1) Cheap gates on every push/PR. Nothing reaches Azure here.
+  - stage: Validate
+    displayName: Validate
+    jobs:
+      - template: pipelines/templates/validate.yml
+
+  # 2) Package the chart ONCE. The exact same .tgz is promoted to dev and prod.
+  - stage: Package
+    displayName: Package chart
+    dependsOn: Validate
+    jobs:
+      - template: pipelines/templates/package-chart.yml
+        parameters:
+          artifactName: $(chartArtifact)
+
+  # 3) Dev: plan -> apply -> deploy. Auto after main builds green.
+  - template: pipelines/templates/env-stages.yml
+    parameters:
+      environment: dev
+      dependsOn: Package
+      serviceConnection: $(serviceConnection)
+      subscriptionId: $(subscriptionId)
+      chartArtifact: $(chartArtifact)
+      imageTag: ${{ parameters.imageTag }}
+      # PR builds stop after plan; only main should apply.
+      applyCondition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+  # 4) Prod: same templates, gated. The 'prod' Azure DevOps Environment carries
+  #    the manual-approval check, so apply/deploy pause until a human approves.
+  - template: pipelines/templates/env-stages.yml
+    parameters:
+      environment: prod
+      dependsOn: Deploy_dev
+      serviceConnection: $(serviceConnection)
+      subscriptionId: $(subscriptionId)
+      chartArtifact: $(chartArtifact)
+      imageTag: ${{ parameters.imageTag }}
+      applyCondition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))

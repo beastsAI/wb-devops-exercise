@@ -1,0 +1,85 @@
+# Base values shared by every environment. Per-env files override only what
+# differs (replicas, host, resources, Key Vault name). The pipeline injects the
+# image at deploy time via --set, so image.tag is intentionally empty here.
+
+image:
+  repository: "" # e.g. wbdevacr.azurecr.io/sample-http-api  (set by pipeline)
+  tag: ""        # immutable tag or digest                    (set by pipeline)
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+
+# Wired to the Azure workload identity. clientId + namespace are injected from
+# Terraform outputs by the pipeline; do not hard-code them here.
+serviceAccount:
+  create: true
+  name: app
+  workloadIdentityClientId: "" # set by pipeline from TF output
+
+# Pods opt in to workload identity with this label.
+podLabels:
+  azure.workload.identity/use: "true"
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+
+# Ingress via the AKS-managed application routing (managed NGINX) add-on. Chosen
+# over a raw LoadBalancer Service so both environments share one external entry
+# point with host-based routing and TLS terminated at the ingress, rather than
+# one public IP per service.
+ingress:
+  enabled: true
+  className: webapprouting.kubernetes.azure.com
+  host: "" # per-env
+  annotations: {}
+
+containerPort: 8080
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# Both probes point at the app's health endpoint. Readiness gates traffic;
+# liveness restarts a wedged pod.
+probes:
+  readiness:
+    path: /healthz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 15
+    periodSeconds: 20
+
+# Run as an unprivileged, read-only pod. These are enforced defaults, not hints.
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Secrets come from Key Vault via the CSI driver, mounted into the pod — never
+# committed here. keyVaultName + tenantId are injected by the pipeline.
+keyVault:
+  enabled: true
+  name: ""     # set by pipeline from TF output
+  tenantId: "" # set by pipeline
+  # Secrets to project. Values live in Key Vault; only names are declared.
+  secrets:
+    - app-connection-string
+
+# Spread replicas across nodes so a single node loss can't take the service down.
+topologySpreadConstraints:
+  enabled: true

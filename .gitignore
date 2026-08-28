@@ -1,0 +1,25 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfplan
+tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# Never commit real variable values (may contain subscription/tenant IDs).
+*.auto.tfvars
+terraform.tfvars
+
+# The lock file IS committed on purpose (pins provider versions):
+!.terraform.lock.hcl
+
+# Helm
+*.tgz
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

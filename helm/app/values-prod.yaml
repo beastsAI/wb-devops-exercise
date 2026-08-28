@@ -1,0 +1,13 @@
+# Prod overrides only. Same chart, more replicas and headroom.
+replicaCount: 3
+
+ingress:
+  host: sample.example.com
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
